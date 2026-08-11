@@ -9,6 +9,8 @@ from werkzeug.wrappers import Response
 from werkzeug.wsgi import wrap_file
 from functools import cached_property
 from minio import Minio
+import urllib3
+from urllib3.util import Retry, Timeout
 import frappe
 from frappe import _
 from frappe.core.doctype.file.file import File
@@ -145,6 +147,34 @@ class DFPExternalStorage(Document):
 		return self.client.list_objects(self.bucket_name, recursive=True)
 
 
+# Uploads and downloads run INSIDE the web request, so the S3 call has to fail
+# well before the web server gives up on the request. minio's default urllib3
+# timeout is 5 MINUTES while gunicorn aborts a request after 120s -- so a slow
+# endpoint kept the worker blocked until gunicorn killed it mid-request. The
+# browser then saw the connection drop with no HTTP status and reported a bare
+# "XMLHttpRequest Error" (job applicants failing to upload a resume), and a
+# worker died with every occurrence.
+#
+# Budget: worst case is (1 + S3_RETRIES) x (connect + read) plus backoff, which
+# must stay under gunicorn's timeout. 2 x (10 + 30) = 80s, comfortably inside.
+S3_CONNECT_TIMEOUT = 10
+S3_READ_TIMEOUT = 30
+S3_RETRIES = 1
+
+
+def dfp_s3_http_client():
+	"""urllib3 pool for the S3 client: fail fast, retry a transient blip once."""
+	return urllib3.PoolManager(
+		timeout=Timeout(connect=S3_CONNECT_TIMEOUT, read=S3_READ_TIMEOUT),
+		retries=Retry(
+			total=S3_RETRIES,
+			backoff_factor=0.3,
+			status_forcelist=[502, 503, 504],
+		),
+		maxsize=10,
+	)
+
+
 class MinioConnection:
 	def __init__(self, endpoint:str, access_key:str, secret_key:str, region:str, secure:bool):
 		self.client = Minio(
@@ -153,6 +183,7 @@ class MinioConnection:
 			secret_key=secret_key,
 			region=region,
 			secure=secure,
+			http_client=dfp_s3_http_client(),
 		)
 
 	def validate_bucket(self, bucket_name:str):
