@@ -1,4 +1,3 @@
-
 import os
 import re
 import io
@@ -17,6 +16,9 @@ from frappe.core.doctype.file.file import File
 from frappe.core.doctype.file.file import URL_PREFIXES
 from frappe.model.document import Document
 from frappe.utils.password import get_decrypted_password
+import time
+from urllib.parse import unquote
+
 
 
 DFP_EXTERNAL_STORAGE_PUBLIC_CACHE_PREFIX = "external_storage_public_file:"
@@ -516,16 +518,27 @@ class DFPExternalStorageFile(File):
 		content = b""
 		if not self.dfp_is_s3_remote_file():
 			return content
-		try:
-			with self.dfp_external_storage_client.get_object(
-				bucket_name=self.dfp_external_storage_doc.bucket_name,
-				object_name=self.dfp_external_storage_s3_key) as response:
-				content = response.read()
-			return content
-		except:
-			error_msg = _("Error downloading file from remote folder")
-			frappe.log_error(title=f"{error_msg}: {self.file_name}")
-			frappe.throw(error_msg)
+		
+		# RETRY LOGIC: Try 3 times to handle Linode/Network flakiness
+		max_retries = 3
+		last_error = None
+		
+		for attempt in range(max_retries):
+			try:
+				with self.dfp_external_storage_client.get_object(
+					bucket_name=self.dfp_external_storage_doc.bucket_name,
+					object_name=self.dfp_external_storage_s3_key) as response:
+					content = response.read()
+				return content # Success!
+			except Exception as e:
+				last_error = e
+				# Wait exponentially (0.5s, 1s) before retrying
+				time.sleep(0.5 * (attempt + 1))
+		
+		# If we get here, all retries failed. Log the REAL error.
+		error_msg = _("Error downloading file from remote folder after {} attempts").format(max_retries)
+		frappe.log_error(title=f"{error_msg}: {self.file_name}", message=str(last_error))
+		frappe.throw(f"{error_msg}: {str(last_error)}")
 		return content
 
 	def dfp_external_storage_stream_file(self) -> t.Iterable[bytes]:
@@ -715,54 +728,75 @@ class DFPExternalStorageFileRenderer:
 		return file(name=file_id, file=file_name)
 
 
-def file(name:str, file:str):
+def file(name: str, file: str):
 	if not name or not file:
 		raise frappe.PageDoesNotExistError()
 
 	cache_key = f"{DFP_EXTERNAL_STORAGE_PUBLIC_CACHE_PREFIX}{name}"
 
-	response_values = frappe.cache().get_value(cache_key)
-	if not response_values:
-		try:
-			doc = frappe.get_doc("File", name)
-			if not doc or not doc.is_downloadable() or doc.file_name != file:
-				raise Exception("File not available")
-		except Exception:
-			# If no document, no read permissions, etc. For security reasons do not give any information, so just raise a 404 error
-			raise frappe.PageDoesNotExistError()
+	# Load cached response ONLY if it is valid and status=200
+	cached = frappe.cache().get_value(cache_key)
+	if cached and cached.get("status") == 200:
+		return Response(**cached)
 
-		response_values = {}
-		response_values["headers"] = []
+	# Load File doc
+	try:
+		doc = frappe.get_doc("File", name)
+	except Exception:
+		raise frappe.PageDoesNotExistError()
 
-		try:
-			presigned_url = doc.dfp_presigned_url_get()
-			if presigned_url:
-				frappe.flags.redirect_location = presigned_url
-				raise frappe.Redirect
-			# Do not stream file if cacheable or smaller than stream buffer chunks size
-			if doc.dfp_is_cacheable() or doc.dfp_file_size < doc.dfp_external_storage_doc.setting_stream_buffer_size:
-				response_values["response"] = doc.dfp_external_storage_download_file()
-			else:
-				response_values["response"] = doc.dfp_external_storage_stream_file()
-				response_values["headers"].append(("Content-Length", doc.dfp_file_size))
-		except frappe.Redirect:
-			raise
-		except:
-			frappe.log_error(f"Error obtaining remote file content: {name}/{file}")
+	# Filename mismatch check (with unquote fix)
+	incoming_filename = unquote(file or "").strip()
+	original_filename = (doc.file_name or "").strip()
 
-		if "response" not in response_values or not response_values["response"]:
-			raise frappe.PageDoesNotExistError()
+	if original_filename != incoming_filename:
+		frappe.log_error(f"Filename mismatch: DB={original_filename}, URL={incoming_filename}")
+		raise frappe.PageDoesNotExistError()
 
-		if doc.dfp_mime_type_guess_by_file_name:
-			response_values["mimetype"] = doc.dfp_mime_type_guess_by_file_name
-		response_values["status"] = 200
+	# PRIVATE FILES SHOULD NEVER BE CACHED
+	cacheable = False if doc.is_private else doc.dfp_is_cacheable()
 
-		if doc.dfp_is_cacheable():
-			frappe.cache().set_value(key=cache_key,
-				val=response_values,
-				expires_in_sec=doc.dfp_external_storage_doc.setting_cache_expiration_secs)
+	# Prepare response
+	response_values = {"headers": []}
 
-	if "status" in response_values and response_values["status"] == 200:
-		return Response(**response_values)
+	try:
+		# Presigned URL (redirect)
+		presigned_url = doc.dfp_presigned_url_get()
+		if presigned_url:
+			frappe.flags.redirect_location = presigned_url
+			raise frappe.Redirect
 
-	raise frappe.PageDoesNotExistError()
+		# Small or cacheable → direct download
+		if cacheable or doc.dfp_file_size < doc.dfp_external_storage_doc.setting_stream_buffer_size:
+			response_values["response"] = doc.dfp_external_storage_download_file()
+		else:
+			# Stream from S3
+			response_values["response"] = doc.dfp_external_storage_stream_file()
+			response_values["headers"].append(("Content-Length", doc.dfp_file_size))
+
+	except frappe.Redirect:
+		raise
+
+	except Exception as e:
+		frappe.log_error(f"Error obtaining remote file content: {name}/{file}", message=str(e))
+		raise frappe.PageDoesNotExistError()
+
+	# No content → 404
+	if "response" not in response_values or not response_values["response"]:
+		raise frappe.PageDoesNotExistError()
+
+	# Add mimetype
+	if doc.dfp_mime_type_guess_by_file_name:
+		response_values["mimetype"] = doc.dfp_mime_type_guess_by_file_name
+
+	response_values["status"] = 200
+
+	# Cache ONLY if allowed
+	if cacheable:
+		frappe.cache().set_value(
+			key=cache_key,
+			val=response_values,
+			expires_in_sec=doc.dfp_external_storage_doc.setting_cache_expiration_secs,
+		)
+
+	return Response(**response_values)
