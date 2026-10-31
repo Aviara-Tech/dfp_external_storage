@@ -17,7 +17,7 @@ from frappe.core.doctype.file.file import URL_PREFIXES
 from frappe.model.document import Document
 from frappe.utils.password import get_decrypted_password
 import time
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 
 
@@ -728,16 +728,27 @@ class DFPExternalStorageFileRenderer:
 		return file(name=file_id, file=file_name)
 
 
+def can_read_private_file(doc) -> bool:
+	"""May the current user open this private file?
+
+	Never for a visitor who is not logged in. Otherwise Frappe's own rule first
+	(the uploader, or someone who can open the record the file is attached to);
+	then any installed app may allow it through a ``dfp_file_access`` hook,
+	called as ``hook(file_doc, user) -> bool``.
+	"""
+	user = frappe.session.user
+	if user == "Guest":
+		return False
+	if doc.is_downloadable():
+		return True
+	return any(frappe.get_attr(method)(doc, user) for method in frappe.get_hooks("dfp_file_access"))
+
+
 def file(name: str, file: str):
 	if not name or not file:
 		raise frappe.PageDoesNotExistError()
 
 	cache_key = f"{DFP_EXTERNAL_STORAGE_PUBLIC_CACHE_PREFIX}{name}"
-
-	# Load cached response ONLY if it is valid and status=200
-	cached = frappe.cache().get_value(cache_key)
-	if cached and cached.get("status") == 200:
-		return Response(**cached)
 
 	# Load File doc
 	try:
@@ -753,8 +764,25 @@ def file(name: str, file: str):
 		frappe.log_error(f"Filename mismatch: DB={original_filename}, URL={incoming_filename}")
 		raise frappe.PageDoesNotExistError()
 
+	# Private files only for a logged-in user who may see them. This check was
+	# lost in 144fb9d (2026-08-11), which let anyone holding a /file/ link open
+	# any private file. It runs before the cache so a cached copy can never
+	# skip it.
+	if doc.is_private and not can_read_private_file(doc):
+		if frappe.session.user == "Guest":
+			# Staff clicking a link while logged out: log in, then come back.
+			frappe.flags.redirect_location = "/login?redirect-to=" + quote(frappe.request.path)
+			raise frappe.Redirect
+		raise frappe.PageDoesNotExistError()
+
 	# PRIVATE FILES SHOULD NEVER BE CACHED
 	cacheable = False if doc.is_private else doc.dfp_is_cacheable()
+
+	# Cached response: public files only, and only if it is valid and status=200
+	if cacheable:
+		cached = frappe.cache().get_value(cache_key)
+		if cached and cached.get("status") == 200:
+			return Response(**cached)
 
 	# Prepare response
 	response_values = {"headers": []}
