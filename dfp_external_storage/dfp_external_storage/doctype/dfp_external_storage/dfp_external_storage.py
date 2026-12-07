@@ -745,6 +745,13 @@ def can_read_private_file(doc) -> bool:
 
 
 def file(name: str, file: str):
+	# Frappe remembers every URL that ended in "Not Found" and answers it with a
+	# 404 for EVERYONE from then on (the "website_404" cache), without running
+	# this function again. Here a 404 can mean "not for you" (private file,
+	# no permission), so one refused click locked the link for Administrator
+	# too. Tell Frappe not to cache anything this request renders.
+	frappe.local.no_cache = 1
+
 	if not name or not file:
 		raise frappe.PageDoesNotExistError()
 
